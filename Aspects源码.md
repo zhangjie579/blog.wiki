@@ -465,4 +465,115 @@ static void __ASPECTS_ARE_BEING_CALLED__(__unsafe_unretained NSObject *self, SEL
 }
 ```
 
+### 移除hook，还原方法实现, 在AspectIdentifier
+```objc
+- (BOOL)remove {
+    return aspect_remove(self, NULL);
+}
 
+static BOOL aspect_remove(AspectIdentifier *aspect, NSError **error) {
+    __block BOOL success = NO;
+    aspect_performLocked(^{
+        id self = aspect.object; // strongify
+        if (!self) {
+            return;
+        }
+        // 1.获取self的关联对象, 它保存着hook方法的描述AspectIdentifier
+        AspectsContainer *aspectContainer = aspect_getContainerForObject(self, aspect.selector);
+        // 2.移除hook的描述AspectIdentifier
+        success = [aspectContainer removeAspect:aspect];
+        
+        // 3.还原hook的class，数据清空
+        aspect_cleanupHookedClassAndSelector(self, aspect.selector);
+        // 4.清空aspect destroy token
+        aspect.object = nil;
+        aspect.block = nil;
+        aspect.selector = NULL;
+    });
+    return success;
+}
+
+/// 清理hook的class, 数据还原、清空
+static void aspect_cleanupHookedClassAndSelector(NSObject *self, SEL selector) {
+    // 1.获取isa
+	Class klass = object_getClass(self);
+    // 2.是否为元类
+    BOOL isMetaClass = class_isMetaClass(klass);
+    // 3.如果是元类, klass -> self, 因为元类hook的也是self, 通过aspect_hookClass得知
+    if (isMetaClass) {
+        klass = (Class)self;
+    }
+    
+    // 4.获取方法的imp
+    Method targetMethod = class_getInstanceMethod(klass, selector);
+    IMP targetMethodIMP = method_getImplementation(targetMethod);
+    // 5.imp为消息机制
+    if (aspect_isMsgForwardIMP(targetMethodIMP)) {
+        // Restore the original method implementation.
+        const char *typeEncoding = method_getTypeEncoding(targetMethod);
+        // 5.1.获取hook方法, 它保存的是原来方法的imp
+        SEL aliasSelector = aspect_aliasForSelector(selector);
+        Method originalMethod = class_getInstanceMethod(klass, aliasSelector);
+        IMP originalIMP = method_getImplementation(originalMethod);
+
+        // 5.2.还原selector的imp
+        class_replaceMethod(klass, selector, originalIMP, typeEncoding);
+    }
+
+    // 6.销毁selector的跟踪 Deregister global tracked selector
+    aspect_deregisterTrackedSelector(self, selector);
+    // 7.获取self的关联对象AspectsContainer
+    AspectsContainer *container = aspect_getContainerForObject(self, selector);
+    // 8.没有aspect, 之前方法已经移除了
+    if (!container.hasAspects) {
+        // Destroy the container
+        // 8.1.销毁self的关联类型AspectsContainer
+        aspect_destroyContainerForObject(self, selector);
+
+        // Figure out how the class was modified to undo the changes.
+        NSString *className = NSStringFromClass(klass);
+        // 8.2.这个为生成新的class，并且isa改为它, 现在还原, 把isa改为原来的
+        if ([className hasSuffix:AspectsSubclassSuffix]) {
+            Class originalClass = NSClassFromString([className stringByReplacingOccurrencesOfString:AspectsSubclassSuffix withString:@""]);
+            object_setClass(self, originalClass);
+        }else {
+            // 8.3.还原forwardInvocation的imp
+            if (isMetaClass) {
+                aspect_undoSwizzleClassInPlace((Class)self);
+            }else if (self.class != klass) {
+            	aspect_undoSwizzleClassInPlace(klass);
+            }
+        }
+    }
+}
+
+/// 销毁selector的AspectTracker
+static void aspect_deregisterTrackedSelector(id self, SEL selector) {
+    // 1.self的isa不是元类 -> return
+    if (!class_isMetaClass(object_getClass(self))) return;
+
+    // 2.
+    NSMutableDictionary *swizzledClassesDict = aspect_getSwizzledClassesDict();
+    NSString *selectorName = NSStringFromSelector(selector);
+    Class currentClass = [self class];
+    AspectTracker *subclassTracker = nil;
+    do {
+        // 3.
+        AspectTracker *tracker = swizzledClassesDict[currentClass];
+        // 4.有sub tracker
+        if (subclassTracker) {
+            [tracker removeSubclassTracker:subclassTracker hookingSelectorName:selectorName];
+        } else {
+            // 移除这个selectorName
+            [tracker.selectorNames removeObject:selectorName];
+        }
+        // 5.swizzledClassesDict中移除这个class
+        if (tracker.selectorNames.count == 0 && tracker.selectorNamesToSubclassTrackers) {
+            [swizzledClassesDict removeObjectForKey:currentClass];
+        }
+        // 6.它为subclassTracker
+        subclassTracker = tracker;
+        // 7.继续找super
+    }while ((currentClass = class_getSuperclass(currentClass)));
+}
+```
